@@ -102,6 +102,22 @@ REQUEST_DELAY = 0.15  # seconds between calls in a batch, to be polite to a free
 # Streamlit app is run from.
 MAPS_CACHE_DIR = os.path.join("data", "cdl_maps")
 
+# lon/lat (EPSG:4326) <-> Web Mercator (EPSG:3857), used for building a
+# bounding box around an arbitrary point (see point_radius_bbox below) --
+# distinct from the Albers transform above, which GetCDLValue needs but the
+# CDL_WM ImageServer/exportImage endpoint does not.
+_LONLAT_TO_WEBMERC = Transformer.from_crs("EPSG:4326", "EPSG:3857", always_xy=True)
+_WEBMERC_TO_LONLAT = Transformer.from_crs("EPSG:3857", "EPSG:4326", always_xy=True)
+MILES_TO_METERS = 1609.344
+
+# The CDL_WM ImageServer reports pixelSizeX/pixelSizeY = 30 (meters) and
+# maxImageWidth/maxImageHeight = 4097 in its own service metadata -- i.e.
+# its native ground resolution, and the hard cap on pixels-per-request.
+# Used to auto-size exportImage requests to the most detail the service can
+# actually give for a given bbox, rather than a fixed guess.
+CDL_NATIVE_PIXEL_M = 30
+CDL_MAX_IMAGE_DIM = 4000  # a bit under the service's 4097 hard cap, for safety margin
+
 # CDL's native projection -- required for GetCDLValue x/y, confirmed from
 # CropScapeR (see module docstring).
 _ALBERS_PROJ4 = (
@@ -418,14 +434,41 @@ def get_cdl_map_png(bbox_3857: tuple[float, float, float, float], year: int,
     return resp.content
 
 
+def _detail_size_for_bbox(bbox_3857: tuple[float, float, float, float],
+                           native_pixel_m: float = CDL_NATIVE_PIXEL_M,
+                           max_dim: int = CDL_MAX_IMAGE_DIM) -> tuple[int, int]:
+    """Pick exportImage `size` (width_px, height_px) for a Web Mercator bbox
+    so the image approximates the CDL's native ~30m/pixel resolution --
+    i.e. the most detail actually available -- capped at `max_dim` so we
+    never exceed the ImageServer's own per-request pixel limit.
+
+    For a county roughly max_dim*native_pixel_m across (~75 miles at the
+    defaults) or smaller, this hits true native resolution. Larger counties
+    get capped at max_dim and end up coarser than native, but still far
+    better than a one-size-fits-all fixed resolution -- e.g. a fixed 1024px
+    export of a 150-mile-wide county is ~4x coarser than what capping at
+    4000px gives you.
+    """
+    xmin, ymin, xmax, ymax = bbox_3857
+    width_m = xmax - xmin
+    height_m = ymax - ymin
+    w_px = min(max_dim, max(1, round(width_m / native_pixel_m)))
+    h_px = min(max_dim, max(1, round(height_m / native_pixel_m)))
+    return (w_px, h_px)
+
+
 def get_county_crop_map(state: str, county: str, year: int,
-                         size: tuple[int, int] = (1024, 1024),
+                         size: Optional[tuple[int, int]] = None,
                          cache_dir: str = MAPS_CACHE_DIR,
                          fips: Optional[str] = None) -> str:
     """Return a local file path to a cached colorized crop-type map PNG for a
     county, fetching + saving it to `cache_dir` if it isn't already cached
     there. Repeat calls for the same state/county/year/size are free (disk
     cache hit, no network call).
+
+    `size` defaults to None, which auto-sizes the export to approximate the
+    CDL's native ~30m/pixel resolution for this county's actual extent (see
+    _detail_size_for_bbox) -- pass an explicit (w, h) to override.
 
     `fips` can be passed directly (e.g. from a full CA county list pulled
     via get_ca_counties_geojson) for counties not in the curated
@@ -434,17 +477,102 @@ def get_county_crop_map(state: str, county: str, year: int,
     """
     if fips is None:
         fips = STATE_COUNTIES[state][county]
+
+    bbox = get_county_extent_3857(fips)
+    if size is None:
+        size = _detail_size_for_bbox(bbox)
+
     os.makedirs(cache_dir, exist_ok=True)
     filename = f"{_slugify(state)}_{_slugify(county)}_{year}_{size[0]}x{size[1]}.png"
     path = os.path.join(cache_dir, filename)
     if os.path.exists(path):
         return path
 
-    bbox = get_county_extent_3857(fips)
     png_bytes = get_cdl_map_png(bbox, year, size=size)
     with open(path, "wb") as f:
         f.write(png_bytes)
     return path
+
+
+def point_radius_bbox(lat: float, lon: float,
+                       radius_miles: float) -> tuple[tuple, tuple]:
+    """Build a square bounding box of `radius_miles` centered on (lat, lon),
+    returned in both the CDL image service's native Web Mercator (for
+    exportImage) and WGS84 lon/lat (for placing the resulting image as a
+    Leaflet/folium ImageOverlay).
+
+    Both bboxes describe the exact same square -- the 4326 one is derived by
+    inverse-projecting the 3857 one's corners, not computed separately via a
+    degrees-per-mile approximation -- so the rendered image and the overlay
+    bounds line up with no skew.
+
+    Returns (bbox_3857, bbox_4326), each an (xmin, ymin, xmax, ymax) tuple
+    (for bbox_4326 that's (lon_min, lat_min, lon_max, lat_max)).
+
+    NOTE: Web Mercator's scale factor is 1/cos(latitude), i.e. one meter of
+    map-projected distance covers *less* real ground the further you are
+    from the equator -- at CA's latitudes (~33-42N) that's a ~20-35%
+    discrepancy, not a rounding error. Without correcting for it, asking
+    for a "5 mile radius" would actually draw a ~4 mile radius. The
+    `/ cos(lat)` below corrects the map-unit radius so the real ground
+    distance to each edge matches `radius_miles` at the center latitude
+    (there's a small residual skew toward the north vs. south edge, since
+    the scale factor itself varies slightly across the box -- negligible
+    for the box sizes this tool uses).
+    """
+    x0, y0 = _LONLAT_TO_WEBMERC.transform(lon, lat)
+    r_m = radius_miles * MILES_TO_METERS / math.cos(math.radians(lat))
+    bbox_3857 = (x0 - r_m, y0 - r_m, x0 + r_m, y0 + r_m)
+
+    lon_min, lat_min = _WEBMERC_TO_LONLAT.transform(bbox_3857[0], bbox_3857[1])
+    lon_max, lat_max = _WEBMERC_TO_LONLAT.transform(bbox_3857[2], bbox_3857[3])
+    bbox_4326 = (lon_min, lat_min, lon_max, lat_max)
+
+    return bbox_3857, bbox_4326
+
+
+def _coord_tag(val: float) -> str:
+    """Filesystem-safe tag for a lat/lon value, e.g. -119.7871 -> 'n1197871'."""
+    sign = "n" if val < 0 else "p"
+    return f"{sign}{abs(round(val, 4)):.4f}".replace(".", "")
+
+
+def get_point_radius_crop_map(lat: float, lon: float, radius_miles: float, year: int,
+                               size: Optional[tuple[int, int]] = None,
+                               cache_dir: str = MAPS_CACHE_DIR) -> tuple[str, tuple]:
+    """Point-radius analog of get_county_crop_map: fetch (and disk-cache) a
+    colorized crop-type map PNG for a square area of `radius_miles` around
+    an arbitrary (lat, lon) -- e.g. a reported trafficking location -- rather
+    than a whole county. Meant to answer "what farms/fields are actually
+    near this specific point" instead of "what does this whole county look
+    like," which a statewide choropleth or county-wide image can't do.
+
+    `size` defaults to None, which auto-sizes to the CDL's native ~30m/pixel
+    resolution for this radius (see _detail_size_for_bbox) -- pass an
+    explicit (w, h) to override. Not currently wired into any app UI; kept
+    here for when point-level crime data (real pins) lands.
+
+    Returns (local_png_path, bbox_4326); bbox_4326 is what the caller should
+    hand to folium's ImageOverlay `bounds` (as [[lat_min, lon_min],
+    [lat_max, lon_max]]) so the image lines up exactly with what was fetched.
+    """
+    bbox_3857, bbox_4326 = point_radius_bbox(lat, lon, radius_miles)
+    if size is None:
+        size = _detail_size_for_bbox(bbox_3857)
+
+    os.makedirs(cache_dir, exist_ok=True)
+    filename = (
+        f"pt_{_coord_tag(lat)}_{_coord_tag(lon)}_r{radius_miles}_{year}_"
+        f"{size[0]}x{size[1]}.png"
+    )
+    path = os.path.join(cache_dir, filename)
+    if os.path.exists(path):
+        return path, bbox_4326
+
+    png_bytes = get_cdl_map_png(bbox_3857, year, size=size)
+    with open(path, "wb") as f:
+        f.write(png_bytes)
+    return path, bbox_4326
 
 
 def get_cdl_legend(rendering_rule: str = "croptypes") -> list[dict]:

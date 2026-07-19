@@ -10,12 +10,25 @@ Layers:
        pull_ca_county_crop_stats.py).
     2. A per-county detailed crop-type image overlay (the same PNG export
        used in the hackathon EDA dashboard's Cropland tab), toggled for one
-       selected county at a time via the sidebar.
+       selected county at a time via the sidebar. This is the primary/most
+       detailed layer -- get_county_crop_map now auto-sizes each export to
+       approximate the CDL's native ~30m/pixel resolution (capped by the
+       image service's own size limit) instead of a fixed resolution, so
+       small counties render at true native detail and even large counties
+       get the best the service can give.
     3. A crime-data layer -- currently a MOCK placeholder, since the
        geography format (county / ZIP / point) the other subteam will
        deliver isn't decided yet. add_crime_layer() below is written as a
        small dispatcher so swapping in their real data later means calling
        it with a different `geography` argument, not redesigning the map.
+
+Note: cropland_utils.py also has point_radius_bbox() / get_point_radius_crop_map(),
+which do the same detailed-overlay trick for an arbitrary lat/lon + radius
+instead of a whole county. That's not wired into this app's UI right now
+(we're focused on the cropland side; the crime-data pins will come from the
+other subteam later) -- but the capability is there and tested for when
+point-level crime data lands and geography="point" in add_crime_layer needs
+a "what's nearby" view.
 
 Run with:
     streamlit run leaflet_ca_map.py
